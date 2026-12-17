@@ -31,6 +31,9 @@
       <a class="menu-item" data-page="network-map">
         <span>⌗</span> Network Map
       </a>
+      <a class="menu-item" data-page="packet-sniffer">
+        <span>≈</span> Packet Sniffer
+      </a>
     </nav>
 
     <div class="menu-title second-title">MONITOR</div>
@@ -477,6 +480,137 @@
 
 
     <!-- ─────────────────────────────────────────────────────────────────────
+         PAGE: PACKET SNIFFER
+    ────────────────────────────────────────────────────────────────────── -->
+    <div id="page-packet-sniffer" class="page">
+
+      <!-- CAPTURE CONFIG -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>Live Packet Capture</h2>
+            <p>Real-time scapy capture with protocol dissection &amp; threat detection</p>
+          </div>
+          <div id="psBadge" class="badge-ready"><span></span> READY</div>
+        </div>
+
+        <div class="input-grid">
+          <div class="input-box">
+            <label>INTERFACE</label>
+            <select id="psInterface"><option>any</option></select>
+          </div>
+          <div class="input-box" style="grid-column: span 2">
+            <label>CAPTURE FILTER (BPF)</label>
+            <div class="input-field">
+              <span class="input-icon">⧩</span>
+              <input id="psFilter" type="text" placeholder="e.g. tcp, udp port 53, host 192.168.1.1">
+            </div>
+          </div>
+          <div class="input-box">
+            <label>&nbsp;</label>
+            <div style="display:flex;gap:8px">
+              <button class="btn-start" id="psStartBtn" style="flex:1">▶ Start</button>
+              <button class="btn-secondary" id="psStopBtn" disabled>■ Stop</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="scan-actions">
+          <button class="btn-secondary" id="psClearBtn">Clear</button>
+          <input id="psDisplayFilter" class="ps-display-filter" type="text"
+                 placeholder="Display filter (tcp, http, arp, suspicious, port 80, host x.x.x.x)…">
+          <button class="btn-secondary" id="psApplyDisplay">Apply</button>
+          <button class="btn-secondary" id="psClearDisplay">Reset</button>
+          <div style="flex:1"></div>
+          <button class="btn-secondary" id="psFollowBtn" disabled>↔ Follow TCP</button>
+          <button class="btn-secondary" id="psProtoStatsBtn">Protocols</button>
+          <button class="btn-secondary" id="psEndpointBtn">Endpoints</button>
+          <button class="btn-secondary" id="psSecStatsBtn">Security</button>
+          <button class="btn-secondary" id="psAlertCfgBtn">Alerts</button>
+          <select id="psExportSel" class="ps-export-sel">
+            <option value="">Export…</option>
+            <option value="csv">CSV</option>
+            <option value="json">JSON</option>
+            <option value="txt">TXT</option>
+            <option value="pcap">PCAP</option>
+          </select>
+        </div>
+      </section>
+
+      <!-- STATS -->
+      <div class="stats-row">
+        <div class="stat-box"><div class="stat-label">PACKETS</div><div class="stat-value cyan" id="psStatTotal">0</div></div>
+        <div class="stat-box"><div class="stat-label">SUSPICIOUS</div><div class="stat-value orange" id="psStatSusp">0</div></div>
+        <div class="stat-box"><div class="stat-label">ALERTS</div><div class="stat-value red" id="psStatAlerts">0</div></div>
+        <div class="stat-box"><div class="stat-label">RATE</div><div class="stat-value" id="psStatRate">-- /s</div></div>
+      </div>
+
+      <!-- MAIN SPLIT: packet table + alerts -->
+      <div class="ps-main">
+        <div class="ps-left">
+          <!-- Packet table -->
+          <div class="table-card">
+            <div class="table-header">
+              <h3>Packet List</h3>
+              <span class="vuln-count-label" id="psShownLabel">0 shown</span>
+            </div>
+            <div class="table-wrap ps-table-wrap">
+              <table class="ps-table">
+                <thead>
+                  <tr>
+                    <th style="width:28px">⚠</th><th style="width:60px">No.</th>
+                    <th style="width:100px">Time</th><th>Source</th>
+                    <th>Destination</th><th style="width:80px">Protocol</th>
+                    <th style="width:64px">Len</th><th>Info</th>
+                  </tr>
+                </thead>
+                <tbody id="psTableBody">
+                  <tr><td colspan="8" class="tbl-empty">Start a capture to see live packets</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Packet detail tabs -->
+          <div class="table-card">
+            <div class="ps-detail-tabs">
+              <button class="ps-dtab active" data-dtab="tree">Packet Details</button>
+              <button class="ps-dtab" data-dtab="hex">Hex Dump</button>
+              <button class="ps-dtab" data-dtab="security">Security Analysis</button>
+              <button class="ps-dtab" data-dtab="raw">Raw / Payload</button>
+            </div>
+            <div class="ps-detail-body">
+              <div id="psDtab-tree" class="ps-dpane active"><div class="ps-tree" id="psTree"><div class="tbl-empty">Select a packet</div></div></div>
+              <pre id="psDtab-hex" class="ps-dpane ps-mono"></pre>
+              <pre id="psDtab-security" class="ps-dpane ps-mono"></pre>
+              <pre id="psDtab-raw" class="ps-dpane ps-mono"></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="ps-right">
+          <!-- Security Alerts -->
+          <div class="table-card ps-alerts-card">
+            <div class="table-header" style="background:rgba(255,68,85,.08)">
+              <h3>🔔 Security Alerts</h3>
+              <span class="vuln-count-label" id="psAlertCount">0 active</span>
+            </div>
+            <div class="ps-alert-list" id="psAlertList">
+              <div class="tbl-empty">No alerts yet</div>
+            </div>
+          </div>
+          <!-- Quick stats -->
+          <div class="table-card">
+            <div class="table-header"><h3>📊 Quick Stats</h3></div>
+            <pre class="ps-mono ps-quickstats" id="psQuickStats">Waiting for packets…</pre>
+          </div>
+        </div>
+      </div>
+
+    </div><!-- /page-packet-sniffer -->
+
+
+    <!-- ─────────────────────────────────────────────────────────────────────
          PAGE: MY SYSTEM
     ────────────────────────────────────────────────────────────────────── -->
     <div id="page-my-system" class="page">
@@ -841,6 +975,23 @@
 
   </main>
 
+
+  <!-- ════════════════════ PACKET SNIFFER MODAL ════════════════════ -->
+  <div class="modal-overlay" id="psModal">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <div class="modal-suptitle">PACKET SNIFFER</div>
+          <h3 id="psModalTitle">Details</h3>
+        </div>
+        <button class="modal-close" id="psModalClose">×</button>
+      </div>
+      <div class="modal-body" id="psModalBody"></div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="psModalOkBtn">Close</button>
+      </div>
+    </div>
+  </div>
 
   <!-- ════════════════════ EXPLOIT MODAL ════════════════════ -->
   <div class="modal-overlay" id="exploitModal">
