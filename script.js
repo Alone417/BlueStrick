@@ -1637,3 +1637,545 @@ Run: <b>pip install pycryptodome</b> then restart app.py</div>`;
 checkBackupReady();
 
 console.log('Backup File v2 module loaded.');
+
+/* ═════════════════════════════════════════════════════════════
+   PACKET SNIFFER — Frontend Logic
+   Live SSE capture, protocol dissection, security alerts, stats,
+   follow-TCP-stream and exports. Backend: /api/sniff/* in app.py
+═════════════════════════════════════════════════════════════ */
+
+if (typeof PAGE_META !== 'undefined') {
+  PAGE_META['packet-sniffer'] =
+    ['Packet Sniffer', 'Live scapy capture with protocol dissection & threat detection'];
+}
+
+// ── State ─────────────────────────────────────────────────────
+let psRunning      = false;
+let psPackets      = [];            // ring buffer of captured packets
+let psAlerts       = [];
+let psSelected     = null;
+let psDisplayFilter = '';
+let psBuffer       = [];            // packets awaiting render
+let psFlushTimer   = null;
+let psStartTime    = 0;
+const PS_MAX       = 10000;         // cap kept in memory
+const PS_MAX_ROWS  = 5000;          // cap rendered rows
+
+const PS_PROTO_COLORS = {
+  TCP:'rgba(52,152,219,.14)', UDP:'rgba(155,89,182,.14)', HTTP:'rgba(0,230,118,.14)',
+  HTTPS:'rgba(39,174,96,.14)', DNS:'rgba(241,196,15,.14)', DHCP:'rgba(230,126,34,.14)',
+  ARP:'rgba(231,76,60,.14)', ICMP:'rgba(149,165,166,.14)', SSH:'rgba(22,160,133,.14)',
+  FTP:'rgba(243,156,18,.14)', SMTP:'rgba(192,57,43,.16)', TELNET:'rgba(142,68,173,.16)',
+  RDP:'rgba(41,128,185,.14)', MySQL:'rgba(211,84,0,.16)', SMB:'rgba(192,57,43,.18)',
+  NetBIOS:'rgba(142,68,173,.18)', NTP:'rgba(26,188,156,.14)', SNMP:'rgba(125,60,152,.16)',
+};
+function psRowColor(protocols) {
+  for (let i = protocols.length - 1; i >= 0; i--) {
+    if (PS_PROTO_COLORS[protocols[i]]) return PS_PROTO_COLORS[protocols[i]];
+  }
+  return 'transparent';
+}
+
+// ── Interfaces ────────────────────────────────────────────────
+async function loadSniffInterfaces() {
+  try {
+    const res  = await fetch(`${API}/sniff/interfaces`);
+    const data = await res.json();
+    const sel = $('psInterface');
+    sel.innerHTML = '<option value="any">any (all interfaces)</option>';
+    (data.interfaces || []).forEach(i => {
+      const o = document.createElement('option');
+      o.value = i; o.textContent = i; sel.appendChild(o);
+    });
+    if (!data.scapy) {
+      $('psBadge').className = 'badge-ready';
+      $('psBadge').innerHTML = '<span></span> NO SCAPY';
+    }
+  } catch { /* backend offline — leave default */ }
+}
+
+// ── Start / Stop / Clear ──────────────────────────────────────
+function startSniff() {
+  if (psRunning) return;
+  const iface  = $('psInterface').value;
+  const filter = $('psFilter').value.trim();
+
+  psRunning = true;
+  psPackets = []; psAlerts = []; psBuffer = []; psSelected = null;
+  psStartTime = Date.now();
+  $('psTableBody').innerHTML = '';
+  $('psAlertList').innerHTML = '<div class="tbl-empty">No alerts yet</div>';
+  $('psTree').innerHTML = '<div class="tbl-empty">Select a packet</div>';
+  $('psDtab-hex').textContent = '';
+  $('psDtab-security').textContent = '';
+  $('psDtab-raw').textContent = '';
+  psSetStat('psStatTotal', 0); psSetStat('psStatSusp', 0);
+  psSetStat('psStatAlerts', 0); $('psStatRate').textContent = '-- /s';
+
+  $('psStartBtn').disabled = true;
+  $('psStopBtn').disabled  = false;
+  $('psFollowBtn').disabled = false;
+  $('psBadge').className = 'badge-scanning';
+  $('psBadge').innerHTML = '<span></span> CAPTURING';
+
+  if (psFlushTimer) clearInterval(psFlushTimer);
+  psFlushTimer = setInterval(flushSniffBuffer, 120);
+
+  streamPost(`${API}/sniff/start`, { interface: iface, filter }, handleSniffEvent, finishSniff);
+}
+
+function handleSniffEvent(ev) {
+  const { event, data } = ev;
+  if (event === 'packet') {
+    psBuffer.push(data);
+  } else if (event === 'alert') {
+    addPsAlert(data);
+  } else if (event === 'error') {
+    psModalAlert('Capture Error', data);
+    finishSniff();
+  } else if (event === 'started') {
+    // capture confirmed running
+  }
+}
+
+function finishSniff() {
+  psRunning = false;
+  if (psFlushTimer) { clearInterval(psFlushTimer); psFlushTimer = null; }
+  flushSniffBuffer();
+  $('psStartBtn').disabled = false;
+  $('psStopBtn').disabled  = true;
+  $('psBadge').className = 'badge-ready';
+  $('psBadge').innerHTML = '<span></span> STOPPED';
+}
+
+function stopSniff() {
+  fetch(`${API}/sniff/stop`, { method: 'POST' }).catch(() => {});
+  finishSniff();
+}
+
+function clearSniff() {
+  stopSniff();
+  psPackets = []; psAlerts = []; psBuffer = [];
+  $('psTableBody').innerHTML = '<tr><td colspan="8" class="tbl-empty">Start a capture to see live packets</td></tr>';
+  $('psAlertList').innerHTML = '<div class="tbl-empty">No alerts yet</div>';
+  $('psTree').innerHTML = '<div class="tbl-empty">Select a packet</div>';
+  $('psDtab-hex').textContent = $('psDtab-security').textContent = $('psDtab-raw').textContent = '';
+  psSetStat('psStatTotal', 0); psSetStat('psStatSusp', 0); psSetStat('psStatAlerts', 0);
+  $('psStatRate').textContent = '-- /s';
+  $('psQuickStats').textContent = 'Waiting for packets…';
+  $('psShownLabel').textContent = '0 shown';
+  $('psBadge').className = 'badge-ready';
+  $('psBadge').innerHTML = '<span></span> READY';
+}
+
+// ── Batched rendering (like the PyQt update timer) ────────────
+function flushSniffBuffer() {
+  if (!psBuffer.length) { updateSniffStats(); return; }
+  const batch = psBuffer;
+  psBuffer = [];
+
+  const body = $('psTableBody');
+  if (body.querySelector('.tbl-empty')) body.innerHTML = '';
+
+  body.parentElement.style.pointerEvents = 'none';  // avoid reflow churn
+  for (const pkt of batch) {
+    psPackets.push(pkt);
+    if (psPackets.length > PS_MAX) psPackets.shift();
+    if (psDisplayFilter && !psMatchesFilter(pkt, psDisplayFilter)) continue;
+    appendPsRow(pkt);
+  }
+  // Cap rendered rows
+  while (body.rows.length > PS_MAX_ROWS) body.deleteRow(0);
+  body.parentElement.style.pointerEvents = '';
+
+  // Auto-scroll to newest
+  const wrap = body.closest('.ps-table-wrap');
+  if (wrap) wrap.scrollTop = wrap.scrollHeight;
+
+  updateSniffStats();
+  updateQuickStats();
+}
+
+function appendPsRow(pkt) {
+  const body = $('psTableBody');
+  const tr = document.createElement('tr');
+  if (pkt.is_suspicious) tr.classList.add('ps-susp');
+  else tr.style.background = psRowColor(pkt.protocols);
+  tr._pkt = pkt;
+
+  const src = pkt.src_port ? `${pkt.src_ip}:${pkt.src_port}` : (pkt.src_ip || '—');
+  const dst = pkt.dst_port ? `${pkt.dst_ip}:${pkt.dst_port}` : (pkt.dst_ip || '—');
+  const proto = pkt.protocols.length ? pkt.protocols[pkt.protocols.length - 1] : 'Unknown';
+
+  tr.innerHTML =
+    `<td class="ps-alert-dot" style="text-align:center">${pkt.is_suspicious ? '⚠' : ''}</td>` +
+    `<td>${pkt.no}</td><td>${pkt.time}</td>` +
+    `<td title="${escHtml(src)}">${escHtml(src)}</td>` +
+    `<td title="${escHtml(dst)}">${escHtml(dst)}</td>` +
+    `<td>${escHtml(proto)}</td><td>${pkt.length}</td>` +
+    `<td title="${escHtml(pkt.info)}">${escHtml(pkt.info)}</td>`;
+
+  tr.addEventListener('click', () => selectPsPacket(tr));
+  body.appendChild(tr);
+}
+
+// ── Selection → detail panes ──────────────────────────────────
+function selectPsPacket(tr) {
+  $$('#psTableBody tr').forEach(r => r.classList.remove('ps-selected'));
+  tr.classList.add('ps-selected');
+  const pkt = tr._pkt;
+  psSelected = pkt;
+  renderPsTree(pkt);
+  $('psDtab-hex').textContent = pkt.hex || '(no data)';
+  $('psDtab-security').textContent = psSecurityText(pkt);
+  $('psDtab-raw').textContent = psRawText(pkt);
+}
+
+function renderPsTree(pkt) {
+  const rows = [];
+  const node = (cls, label, val) =>
+    rows.push(`<div class="ps-tree-node ${cls}">${val !== undefined
+      ? `<b>${escHtml(label)}:</b> ${escHtml(String(val))}` : escHtml(label)}</div>`);
+
+  node('root', `Frame — ${pkt.length} bytes on wire`);
+  node('child', 'Arrival Time', pkt.timestamp);
+  node('child', 'Protocols', pkt.protocols.join(' / '));
+
+  if (pkt.src_mac || pkt.dst_mac) {
+    node('root', 'Ethernet II');
+    if (pkt.src_mac) node('child', 'Source MAC', pkt.src_mac);
+    if (pkt.dst_mac) node('child', 'Destination MAC', pkt.dst_mac);
+  }
+  if (pkt.src_ip) {
+    node('root', pkt.protocols.includes('IPv6') ? 'Internet Protocol v6' : 'Internet Protocol v4');
+    node('child', 'Source Address', pkt.src_ip);
+    node('child', 'Destination Address', pkt.dst_ip);
+    if (pkt.ttl) node('child', 'Time to Live', pkt.ttl);
+  }
+  if (pkt.src_port) {
+    node('root', pkt.protocols.includes('TCP') ? 'Transmission Control Protocol' : 'User Datagram Protocol');
+    node('child', 'Source Port', pkt.src_port);
+    node('child', 'Destination Port', pkt.dst_port);
+    if (pkt.flags) node('child', 'Flags', pkt.flags);
+    if (pkt.protocols.includes('TCP')) {
+      node('child', 'Window', pkt.window);
+      node('child', 'Seq', pkt.seq);
+      node('child', 'Ack', pkt.ack);
+    }
+  }
+  if (pkt.is_suspicious) node('root', '⚠️ Suspicious: ' + pkt.reasons.join(', '));
+  $('psTree').innerHTML = rows.join('');
+}
+
+function psSecurityText(pkt) {
+  if (!pkt.is_suspicious) {
+    return 'No suspicious activity detected in this packet.\n\nThis appears to be normal network traffic.';
+  }
+  let t = '⚠️ SUSPICIOUS PACKET DETECTED ⚠️\n\nReasons:\n';
+  pkt.reasons.forEach(r => t += `  • ${r}\n`);
+  t += '\nThis packet may indicate:\n  • Network reconnaissance\n  • Attack attempt\n  • Misconfiguration\n  • Malicious activity\n';
+  if (pkt.protocols.includes('ARP'))    t += '\n⚠️ ARP packets can be used for ARP spoofing attacks!';
+  if (pkt.protocols.includes('ICMP'))   t += '\n⚠️ ICMP can be used for network mapping and DoS!';
+  if (pkt.protocols.includes('TELNET')) t += '\n⚠️ Telnet is unencrypted — credentials can be intercepted!';
+  if (pkt.protocols.includes('SMB'))    t += '\n⚠️ SMB is often targeted by ransomware and exploits!';
+  if (pkt.flags && pkt.flags.includes('SYN') && !pkt.flags.includes('ACK'))
+    t += '\n⚠️ SYN-only packets may indicate port scanning!';
+  if (pkt.ttl === 0) t += '\n⚠️ TTL=0 is highly unusual and may indicate an attack!';
+  return t;
+}
+
+function psRawText(pkt) {
+  let t = `Protocols : ${pkt.protocols.join(' / ')}\nInfo      : ${pkt.info}\n`;
+  t += `Length    : ${pkt.length} bytes\n`;
+  if (pkt.flags)  t += `TCP Flags : ${pkt.flags}\n`;
+  t += '\n── Payload (printable) ──\n';
+  t += pkt.payload ? pkt.payload : '[no application payload]';
+  return t;
+}
+
+// ── Display filter (ported packet_matches_filter) ─────────────
+function psMatchesFilter(pkt, expr) {
+  if (!expr) return true;
+  const fl = expr.toLowerCase();
+  const info = (pkt.info || '').toLowerCase();
+  const checks = {
+    tcp: pkt.protocols.includes('TCP'), udp: pkt.protocols.includes('UDP'),
+    http: pkt.protocols.includes('HTTP'), https: pkt.protocols.includes('HTTPS'),
+    dns: pkt.protocols.includes('DNS'), dhcp: pkt.protocols.includes('DHCP'),
+    arp: pkt.protocols.includes('ARP'), icmp: pkt.protocols.includes('ICMP'),
+    ssh: pkt.protocols.includes('SSH'), ftp: pkt.protocols.includes('FTP'),
+    suspicious: pkt.is_suspicious,
+  };
+  for (const [proto, ok] of Object.entries(checks)) {
+    if (new RegExp(`\\b${proto}\\b`).test(fl) && !ok) return false;
+  }
+  const parts = expr.split(/\s+/);
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i].toLowerCase();
+    if ((p === 'host' || p === 'src' || p === 'dst') && parts[i + 1]) {
+      const ip = parts[i + 1];
+      if ((p === 'host' || p === 'src') && ip !== pkt.src_ip &&
+          (p === 'host' || p === 'dst') && ip !== pkt.dst_ip) return false;
+      if (p === 'src' && ip !== pkt.src_ip) return false;
+      if (p === 'dst' && ip !== pkt.dst_ip) return false;
+    }
+    if (p === 'port' && parts[i + 1]) {
+      const port = parts[i + 1];
+      if (port !== pkt.src_port && port !== pkt.dst_port) return false;
+    }
+  }
+  if (!/\b(tcp|udp|http|https|dns|dhcp|arp|icmp|ssh|ftp|suspicious|host|src|dst|port)\b/.test(fl)) {
+    return info.includes(fl);
+  }
+  return true;
+}
+
+function applyPsDisplayFilter() {
+  psDisplayFilter = $('psDisplayFilter').value.trim();
+  const body = $('psTableBody');
+  body.innerHTML = '';
+  const matches = psPackets.filter(p => psMatchesFilter(p, psDisplayFilter));
+  matches.slice(-PS_MAX_ROWS).forEach(appendPsRow);
+  if (!matches.length) body.innerHTML = '<tr><td colspan="8" class="tbl-empty">No packets match the filter</td></tr>';
+  $('psShownLabel').textContent = `${matches.length} shown`;
+}
+function clearPsDisplayFilter() {
+  $('psDisplayFilter').value = '';
+  psDisplayFilter = '';
+  applyPsDisplayFilter();
+}
+
+// ── Stats ─────────────────────────────────────────────────────
+function psSetStat(id, v) { $(id).textContent = v; }
+
+function updateSniffStats() {
+  psSetStat('psStatTotal', psPackets.length);
+  psSetStat('psStatSusp', psPackets.reduce((n, p) => n + (p.is_suspicious ? 1 : 0), 0));
+  psSetStat('psStatAlerts', psAlerts.length);
+  const shown = $('psTableBody').querySelectorAll('tr:not(:has(.tbl-empty))').length;
+  $('psShownLabel').textContent = `${shown} shown`;
+  const elapsed = (Date.now() - psStartTime) / 1000;
+  if (psRunning && elapsed > 0) {
+    $('psStatRate').textContent = (psPackets.length / elapsed).toFixed(1) + ' /s';
+  }
+}
+
+function updateQuickStats() {
+  if (!psPackets.length) return;
+  const counts = {};
+  psPackets.slice(-100).forEach(p => p.protocols.forEach(pr => counts[pr] = (counts[pr] || 0) + 1));
+  let t = `Total Packets : ${psPackets.length}\n`;
+  t += `Suspicious    : ${psPackets.reduce((n, p) => n + (p.is_suspicious ? 1 : 0), 0)}\n`;
+  t += `Alerts        : ${psAlerts.length}\n\nRecent Protocols:\n`;
+  Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 6)
+    .forEach(([k, v]) => t += `  ${k.padEnd(8)} ${v}\n`);
+  $('psQuickStats').textContent = t;
+}
+
+// ── Alerts ────────────────────────────────────────────────────
+function addPsAlert(alert) {
+  psAlerts.push(alert);
+  const list = $('psAlertList');
+  if (list.querySelector('.tbl-empty')) list.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = `ps-alert-item sev-${alert.severity}`;
+  div.innerHTML =
+    `<div class="ps-a-top"><span class="ps-a-type">${escHtml(alert.type)}</span>` +
+    `<span class="ps-a-time">${escHtml(alert.time)} · ${escHtml(alert.severity)}</span></div>` +
+    `<div class="ps-a-desc">${escHtml(alert.description)}</div>`;
+  list.insertBefore(div, list.firstChild);
+  while (list.children.length > 100) list.removeChild(list.lastChild);
+  $('psAlertCount').textContent = `${psAlerts.length} active`;
+  psSetStat('psStatAlerts', psAlerts.length);
+}
+
+// ── Modal helpers ─────────────────────────────────────────────
+function psOpenModal(title, html) {
+  $('psModalTitle').textContent = title;
+  $('psModalBody').innerHTML = html;
+  $('psModal').classList.add('open');
+}
+function psCloseModal() { $('psModal').classList.remove('open'); }
+function psModalAlert(title, msg) { psOpenModal(title, `<p style="color:var(--muted)">${escHtml(msg)}</p>`); }
+
+// ── Statistics dialogs ────────────────────────────────────────
+function psProtocolStats() {
+  if (!psPackets.length) return psModalAlert('Protocols', 'No packets captured yet.');
+  const stats = {}, susp = {};
+  psPackets.forEach(p => {
+    p.protocols.forEach(pr => stats[pr] = (stats[pr] || 0) + 1);
+    if (p.is_suspicious) p.reasons.forEach(r => susp[r] = (susp[r] || 0) + 1);
+  });
+  let html = psStatTable(['Protocol', 'Count'], Object.entries(stats).sort((a, b) => b[1] - a[1]));
+  if (Object.keys(susp).length) {
+    html += '<div class="ps-modal-section" style="margin-top:14px"><h4>Suspicious Activity</h4></div>';
+    html += psStatTable(['Reason', 'Count'], Object.entries(susp).sort((a, b) => b[1] - a[1]));
+  }
+  psOpenModal('Protocol Hierarchy', html);
+}
+
+function psEndpointStats() {
+  if (!psPackets.length) return psModalAlert('Endpoints', 'No packets captured yet.');
+  const ep = {};
+  const get = ip => ep[ip] || (ep[ip] = { sent: 0, recv: 0, bytes: 0, susp: 0 });
+  psPackets.forEach(p => {
+    if (p.src_ip) { const e = get(p.src_ip); e.sent++; e.bytes += p.length; if (p.is_suspicious) e.susp++; }
+    if (p.dst_ip) { get(p.dst_ip).recv++; }
+  });
+  const rows = Object.entries(ep).sort((a, b) => b[1].bytes - a[1].bytes)
+    .map(([ip, e]) => [ip, e.sent, e.recv, e.bytes, e.susp]);
+  psOpenModal('Endpoints', psStatTable(['IP', 'Sent', 'Received', 'Bytes', 'Suspicious'], rows));
+}
+
+function psSecurityStats() {
+  if (!psAlerts.length) return psModalAlert('Security', 'No security alerts have been generated.');
+  const types = {}, sev = {}, src = {};
+  psAlerts.forEach(a => {
+    types[a.type] = (types[a.type] || 0) + 1;
+    sev[a.severity] = (sev[a.severity] || 0) + 1;
+    src[a.source] = (src[a.source] || 0) + 1;
+  });
+  let html = `<div class="ps-modal-section"><h4>Severity Breakdown</h4>` +
+    psStatTable(['Severity', 'Count'], Object.entries(sev).sort((a, b) => b[1] - a[1])) + '</div>';
+  html += `<div class="ps-modal-section"><h4>Alert Types</h4>` +
+    psStatTable(['Type', 'Count'], Object.entries(types).sort((a, b) => b[1] - a[1])) + '</div>';
+  html += `<div class="ps-modal-section"><h4>Top Sources</h4>` +
+    psStatTable(['Source', 'Alerts'], Object.entries(src).sort((a, b) => b[1] - a[1]).slice(0, 10)) + '</div>';
+  psOpenModal('Security Statistics', html);
+}
+
+function psStatTable(headers, rows) {
+  let h = '<div class="table-wrap"><table><thead><tr>' +
+    headers.map(x => `<th>${escHtml(x)}</th>`).join('') + '</tr></thead><tbody>';
+  rows.forEach(r => h += '<tr>' + r.map(c => `<td>${escHtml(String(c))}</td>`).join('') + '</tr>');
+  return h + '</tbody></table></div>';
+}
+
+// ── Follow TCP stream ─────────────────────────────────────────
+function psFollowStream() {
+  if (!psSelected || !psSelected.protocols.includes('TCP'))
+    return psModalAlert('Follow TCP Stream', 'Select a TCP packet first.');
+  const a = psSelected;
+  const stream = psPackets.filter(p => p.protocols.includes('TCP') && (
+    (p.src_ip === a.src_ip && p.src_port === a.src_port && p.dst_ip === a.dst_ip && p.dst_port === a.dst_port) ||
+    (p.src_ip === a.dst_ip && p.src_port === a.dst_port && p.dst_ip === a.src_ip && p.dst_port === a.src_port)
+  ));
+  if (!stream.length) return psModalAlert('Follow TCP Stream', 'No related packets found.');
+  let text = '';
+  stream.forEach(p => {
+    const dir = (p.src_ip === a.src_ip && p.src_port === a.src_port) ? '→' : '←';
+    const mark = p.is_suspicious ? '⚠️ ' : '';
+    text += `${p.time} ${mark}${dir} ${p.payload || '[no payload]'}\n`;
+  });
+  psOpenModal(`TCP Stream — ${a.src_ip}:${a.src_port} ↔ ${a.dst_ip}:${a.dst_port}`,
+              `<div class="ps-stream-text">${escHtml(text)}</div>`);
+}
+
+// ── Alert threshold config ────────────────────────────────────
+async function psAlertConfig() {
+  let cur = { arp_spoof: 2, ping_flood: 50, syn_flood: 100, port_scan: 20, icmp_redirect: 1, smb_attack: 5 };
+  try { cur = (await (await fetch(`${API}/sniff/config`)).json()).thresholds || cur; } catch {}
+  const labels = {
+    arp_spoof: 'ARP Spoofing', ping_flood: 'Ping Flood (/s)', syn_flood: 'SYN Flood (/s)',
+    port_scan: 'Port Scan (ports/10s)', icmp_redirect: 'ICMP Redirect', smb_attack: 'SMB Attacks',
+  };
+  let html = '<div class="ps-modal-section"><h4>Alert Thresholds</h4>';
+  Object.keys(labels).forEach(k => {
+    html += `<div class="ps-cfg-row"><label>${labels[k]}</label>` +
+      `<input type="number" min="1" id="psCfg_${k}" value="${cur[k]}"></div>`;
+  });
+  html += '</div><button class="btn-start" id="psCfgSave" style="width:100%">Save Thresholds</button>';
+  psOpenModal('Configure Alerts', html);
+  $('psCfgSave').addEventListener('click', async () => {
+    const body = {};
+    Object.keys(labels).forEach(k => body[k] = parseInt($(`psCfg_${k}`).value, 10) || cur[k]);
+    try {
+      await fetch(`${API}/sniff/config`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      psCloseModal();
+    } catch (e) { psModalAlert('Error', e.message); }
+  });
+}
+
+// ── Exports ───────────────────────────────────────────────────
+function psDownload(name, text, mime) {
+  const blob = new Blob([text], { type: mime });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function psExport(fmt) {
+  if (!fmt) return;
+  if (fmt === 'pcap') {
+    if (!psPackets.length) return psModalAlert('Export', 'No packets to export.');
+    window.open(`${API}/sniff/export/pcap`, '_blank');
+    return;
+  }
+  if (!psPackets.length) return psModalAlert('Export', 'No packets to export.');
+  const ts = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  if (fmt === 'csv') {
+    let c = 'Suspicious,No,Time,Source,Destination,Protocol,Length,Info\n';
+    psPackets.forEach(p => {
+      const s = p.src_port ? `${p.src_ip}:${p.src_port}` : p.src_ip;
+      const d = p.dst_port ? `${p.dst_ip}:${p.dst_port}` : p.dst_ip;
+      c += `${p.is_suspicious},${p.no},${p.time},${s},${d},${p.protocols.join('/')},${p.length},"${(p.info||'').replace(/"/g,'""')}"\n`;
+    });
+    psDownload(`capture_${ts}.csv`, c, 'text/csv');
+  } else if (fmt === 'json') {
+    psDownload(`capture_${ts}.json`, JSON.stringify(psPackets, null, 2), 'application/json');
+  } else if (fmt === 'txt') {
+    let t = '';
+    psPackets.forEach(p => {
+      t += `Packet ${p.no}:\n`;
+      if (p.is_suspicious) t += `  ⚠️ SUSPICIOUS: ${p.reasons.join(', ')}\n`;
+      t += `  Time: ${p.time}\n  Source: ${p.src_ip}:${p.src_port}\n  Destination: ${p.dst_ip}:${p.dst_port}\n`;
+      t += `  Protocols: ${p.protocols.join(', ')}\n  Length: ${p.length}\n  Info: ${p.info}\n\n`;
+    });
+    psDownload(`capture_${ts}.txt`, t, 'text/plain');
+  }
+}
+
+// ── Wiring ────────────────────────────────────────────────────
+(function initPacketSniffer() {
+  const byId = id => document.getElementById(id);
+  if (!byId('psStartBtn')) return;   // page not present
+
+  byId('psStartBtn').addEventListener('click', startSniff);
+  byId('psStopBtn').addEventListener('click', stopSniff);
+  byId('psClearBtn').addEventListener('click', clearSniff);
+  byId('psFilter').addEventListener('keydown', e => { if (e.key === 'Enter') startSniff(); });
+
+  byId('psApplyDisplay').addEventListener('click', applyPsDisplayFilter);
+  byId('psClearDisplay').addEventListener('click', clearPsDisplayFilter);
+  byId('psDisplayFilter').addEventListener('keydown', e => { if (e.key === 'Enter') applyPsDisplayFilter(); });
+
+  byId('psFollowBtn').addEventListener('click', psFollowStream);
+  byId('psProtoStatsBtn').addEventListener('click', psProtocolStats);
+  byId('psEndpointBtn').addEventListener('click', psEndpointStats);
+  byId('psSecStatsBtn').addEventListener('click', psSecurityStats);
+  byId('psAlertCfgBtn').addEventListener('click', psAlertConfig);
+  byId('psExportSel').addEventListener('change', function () { psExport(this.value); this.value = ''; });
+
+  byId('psModalClose').addEventListener('click', psCloseModal);
+  byId('psModalOkBtn').addEventListener('click', psCloseModal);
+  byId('psModal').addEventListener('click', e => { if (e.target === byId('psModal')) psCloseModal(); });
+
+  // Detail sub-tabs
+  document.querySelectorAll('.ps-dtab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.ps-dtab').forEach(b => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.ps-dpane').forEach(p =>
+        p.classList.toggle('active', p.id === `psDtab-${btn.dataset.dtab}`));
+    });
+  });
+
+  // Lazy-load interfaces when the page is opened (and once now)
+  const navItem = document.querySelector('.menu-item[data-page="packet-sniffer"]');
+  if (navItem) navItem.addEventListener('click', loadSniffInterfaces);
+  loadSniffInterfaces();
+})();
+
+console.log('Packet Sniffer module loaded.');
