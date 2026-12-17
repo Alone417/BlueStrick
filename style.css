@@ -1404,3 +1404,108 @@ footer {
   font-family: 'Courier New', monospace;
 }
 .bk-file-size { color: var(--muted); }
+/* ══════════════════════════════════════════════════════════
+   PACKET SNIFFER PAGE
+══════════════════════════════════════════════════════════ */
+.ps-display-filter {
+  flex: 1; min-width: 220px;
+  background: #04070c; border: 1px solid var(--border);
+  border-radius: 7px; color: var(--text);
+  font-size: 12px; font-family: monospace;
+  padding: 8px 12px; outline: none;
+}
+.ps-display-filter:focus { border-color: rgba(0,229,255,.45); }
+.ps-export-sel { width: auto; height: 36px; font-size: 12px; }
+
+/* Main split: packet list/detail on the left, alerts on the right */
+.ps-main {
+  display: grid;
+  grid-template-columns: 3fr 1fr;
+  gap: 16px;
+  align-items: start;
+}
+.ps-left  { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.ps-right { display: flex; flex-direction: column; gap: 16px; }
+
+.ps-table-wrap { max-height: 360px; overflow-y: auto; }
+.ps-table { width: 100%; }
+.ps-table tbody td {
+  font-family: 'Courier New', monospace;
+  font-size: 11px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-width: 260px;
+}
+.ps-table tbody tr { cursor: pointer; }
+.ps-table tbody tr.ps-selected td { outline: 1px solid var(--cyan); }
+.ps-table tbody tr.ps-susp td { background: rgba(255,68,85,.10) !important; }
+.ps-alert-dot { color: var(--red); }
+
+/* Detail tabs */
+.ps-detail-tabs {
+  display: flex; gap: 4px; padding: 10px 14px;
+  border-bottom: 1px solid var(--border); background: #080d14;
+}
+.ps-dtab {
+  background: var(--panel2); border: 1px solid var(--border);
+  color: var(--muted); padding: 6px 14px; border-radius: 6px;
+  cursor: pointer; font-size: 12px; font-weight: 600;
+}
+.ps-dtab:hover { color: var(--text); border-color: #2a3f5f; }
+.ps-dtab.active { color: var(--cyan); border-color: var(--cyan); background: rgba(0,229,255,.08); }
+.ps-detail-body { height: 230px; overflow: auto; }
+.ps-dpane { display: none; padding: 12px 16px; margin: 0; }
+.ps-dpane.active { display: block; }
+.ps-mono {
+  font-family: 'Courier New', monospace; font-size: 11px;
+  line-height: 1.55; color: var(--text);
+  white-space: pre-wrap; word-break: break-word;
+}
+#psDtab-security { color: var(--orange); }
+
+/* Detail tree */
+.ps-tree { font-family: 'Courier New', monospace; font-size: 11px; }
+.ps-tree-node { padding: 2px 0; }
+.ps-tree-node.root { color: var(--cyan); font-weight: 700; margin-top: 6px; }
+.ps-tree-node.child { color: var(--muted); padding-left: 20px; }
+.ps-tree-node.child b { color: var(--text); font-weight: 600; }
+
+/* Alerts panel */
+.ps-alerts-card { display: flex; flex-direction: column; }
+.ps-alert-list {
+  padding: 8px; max-height: 300px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.ps-alert-item {
+  background: #080d14; border: 1px solid var(--border);
+  border-left: 3px solid var(--muted);
+  border-radius: 6px; padding: 8px 10px; font-size: 11px;
+}
+.ps-alert-item .ps-a-top { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+.ps-alert-item .ps-a-type { font-weight: 700; color: var(--text); }
+.ps-alert-item .ps-a-time { color: var(--muted); font-size: 10px; }
+.ps-alert-item .ps-a-desc { color: var(--muted); line-height: 1.4; }
+.ps-alert-item.sev-Low      { border-left-color: #f1c40f; }
+.ps-alert-item.sev-Medium   { border-left-color: var(--orange); }
+.ps-alert-item.sev-High     { border-left-color: #e74c3c; }
+.ps-alert-item.sev-Critical { border-left-color: var(--red); background: rgba(255,68,85,.07); }
+
+.ps-quickstats { padding: 12px 16px; margin: 0; color: var(--muted); max-height: 220px; overflow:auto; }
+
+/* Modal tables reuse .table styles; small helpers */
+.ps-modal-section { margin-bottom: 16px; }
+.ps-modal-section h4 { font-size: 13px; color: var(--cyan); margin-bottom: 8px; }
+.ps-cfg-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.ps-cfg-row label { font-size: 12px; color: var(--muted); }
+.ps-cfg-row input {
+  width: 120px; background: #04070c; border: 1px solid var(--border);
+  border-radius: 6px; color: var(--text); padding: 6px 10px; font-size: 12px; outline: none;
+}
+.ps-cfg-row input:focus { border-color: var(--cyan); }
+.ps-stream-text {
+  background: #04070c; border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px; font-family: 'Courier New', monospace; font-size: 11px;
+  line-height: 1.6; white-space: pre-wrap; max-height: 420px; overflow-y: auto; color: var(--text);
+}
+
+@media (max-width: 1100px) {
+  .ps-main { grid-template-columns: 1fr; }
+}
