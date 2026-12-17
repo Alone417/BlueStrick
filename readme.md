@@ -159,6 +159,27 @@ Interactive canvas-based topology visualizer:
 
 ---
 
+### ≈ Packet Sniffer (Live Capture)
+
+A Wireshark-like real-time analyzer (powered by **scapy**) under the Analysis section:
+- Live packet capture streamed to the browser over SSE
+- Full protocol dissection — Ethernet / IP / IPv6 / ARP / TCP / UDP / ICMP, plus
+  application layers (HTTP, HTTPS, SSH, FTP, SMTP, DNS, TELNET, RDP, MySQL, SMB,
+  NetBIOS, DHCP, TFTP, SNMP, NTP, mDNS, UPnP)
+- Per-packet **Details tree**, **Hex dump**, **Security Analysis** and **Raw/Payload** panes
+- Protocol color-coding and suspicious-packet highlighting
+- Capture (BPF) filter and in-browser display filter (`tcp`, `http`, `arp`, `suspicious`, `port 80`, `host x.x.x.x`, …)
+- **Real-time threat detection** — ARP spoofing, ping flood, SYN flood, port scan,
+  ping sweep, ICMP redirect and suspicious-protocol/TTL=0 alerts (configurable thresholds).
+  Alerts also flow into **My System → Security Logs**.
+- Statistics: Protocol hierarchy, Endpoints, Security statistics, live quick-stats
+- **Follow TCP Stream** and export to **CSV / JSON / TXT / PCAP**
+
+> Requires root/administrator privileges and `scapy` (`pip install scapy`). If scapy is
+> missing the rest of BlueStrike still runs; only this page is disabled.
+
+---
+
 ### 💻 My System (Live Monitor)
 
 Real-time system dashboard — auto-refreshes every 5 seconds.
@@ -225,6 +246,21 @@ All endpoints are served at `http://localhost:5000/api/`
 |--------|----------|-------------|
 | `POST` | `/api/discover` | Start host discovery (streaming SSE) |
 | `POST` | `/api/discover/stop` | Stop active discovery |
+
+### Packet Sniffer
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET`  | `/api/sniff/interfaces` | List capture interfaces + scapy/root status |
+| `POST` | `/api/sniff/start` | Start live capture (streaming SSE: `packet` / `alert` events) |
+| `POST` | `/api/sniff/stop` | Stop active capture |
+| `GET`/`POST` | `/api/sniff/config` | Get or set alert thresholds |
+| `GET`  | `/api/sniff/export/pcap` | Download captured packets as `.pcap` |
+
+**POST `/api/sniff/start` body:**
+```json
+{ "interface": "eth0", "filter": "tcp port 80" }
+```
 
 ### Exploit Engine
 
@@ -330,6 +366,8 @@ nvidia-smi is not installed or no NVIDIA GPU is present. AMD/Intel GPU stats req
 ```
 flask>=3.0.0
 flask-cors>=4.0.0
+pycryptodome>=3.19.0
+scapy>=2.5.0
 ```
 
 ### System
