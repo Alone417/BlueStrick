@@ -1682,6 +1682,528 @@ def api_backup_delete_key(key_name: str):
     return jsonify({'ok': True})
 
 
+# ═════════════════════════════════════════════════════════════
+#  PACKET SNIFFER  —  live scapy capture + security engine
+#  (ported from packet_sniffer.py PacketInfo / RealTimeCaptureThread)
+# ═════════════════════════════════════════════════════════════
+
+from collections import deque, defaultdict
+
+# Scapy is optional — capture routes degrade gracefully if it's missing.
+try:
+    from scapy.all import AsyncSniffer, get_if_list, wrpcap
+    from scapy.layers.l2 import ARP, Ether
+    from scapy.layers.inet import IP, TCP, UDP, ICMP
+    from scapy.packet import Raw
+    try:
+        from scapy.layers.inet6 import IPv6
+        _IPV6_OK = True
+    except Exception:
+        IPv6 = None
+        _IPV6_OK = False
+    SCAPY_AVAILABLE = True
+except Exception:
+    SCAPY_AVAILABLE = False
+    _IPV6_OK = False
+
+# TCP application-layer ports → protocol label
+_TCP_APP_PORTS = {
+    80: 'HTTP', 443: 'HTTPS', 22: 'SSH', 21: 'FTP', 25: 'SMTP',
+    53: 'DNS', 23: 'TELNET', 3389: 'RDP', 3306: 'MySQL',
+    445: 'SMB', 139: 'NetBIOS',
+}
+_UDP_APP_PORTS = {
+    53: 'DNS', 67: 'DHCP', 68: 'DHCP', 69: 'TFTP', 161: 'SNMP',
+    162: 'SNMP', 123: 'NTP', 5353: 'mDNS', 1900: 'UPnP',
+}
+# Ports that always mark a packet suspicious (unencrypted / commonly attacked)
+_SUSPICIOUS_PROTO_PORTS = {
+    445: 'SMB (potential EternalBlue)', 139: 'NetBIOS', 1433: 'MSSQL',
+    3306: 'MySQL', 3389: 'RDP', 23: 'Telnet (unencrypted)',
+    21: 'FTP (unencrypted)', 513: 'rlogin', 514: 'rsh',
+}
+_ICMP_TYPES = {
+    0: 'Echo Reply', 3: 'Destination Unreachable', 5: 'Redirect Message',
+    8: 'Echo Request', 11: 'Time Exceeded', 13: 'Timestamp Request',
+    14: 'Timestamp Reply', 30: 'Traceroute',
+}
+
+
+def _tcp_flags_str(val: int) -> str:
+    names = [(0x01, 'FIN'), (0x02, 'SYN'), (0x04, 'RST'), (0x08, 'PSH'),
+             (0x10, 'ACK'), (0x20, 'URG'), (0x40, 'ECE'), (0x80, 'CWR')]
+    flags = [n for bit, n in names if val & bit]
+    return '[{}]'.format(' '.join(flags)) if flags else ''
+
+
+def _hex_view(raw: bytes, limit: int = 2048) -> str:
+    raw = raw[:limit]
+    out = []
+    for i in range(0, len(raw), 16):
+        chunk = raw[i:i + 16]
+        hex_part = ' '.join(f'{b:02x}' for b in chunk).ljust(47)
+        ascii_part = ''.join(chr(b) if 32 <= b <= 126 else '.' for b in chunk)
+        out.append(f'{i:04x}  {hex_part}  {ascii_part}')
+    return '\n'.join(out)
+
+
+def _parse_packet(packet, seq: int) -> Dict:
+    """Dissect a scapy packet into a JSON-safe dict (mirrors PacketInfo)."""
+    now = datetime.now()
+    d = {
+        'no': seq, 'time': now.strftime('%H:%M:%S.%f')[:-3],
+        'timestamp': now.isoformat(),
+        'protocols': [], 'src_ip': '', 'dst_ip': '', 'src_port': '',
+        'dst_port': '', 'src_mac': '', 'dst_mac': '', 'length': len(packet),
+        'info': '', 'ttl': 0, 'flags': '', 'window': 0, 'seq': 0, 'ack': 0,
+        'is_suspicious': False, 'reasons': [], 'payload': '',
+    }
+    reasons = d['reasons']
+
+    def mark(reason):
+        d['is_suspicious'] = True
+        reasons.append(reason)
+
+    try:
+        if Ether in packet:
+            d['protocols'].append('Ethernet')
+            d['src_mac'] = packet[Ether].src
+            d['dst_mac'] = packet[Ether].dst
+
+        if IP in packet:
+            d['protocols'].append('IP')
+            ip = packet[IP]
+            d['src_ip'], d['dst_ip'], d['ttl'] = ip.src, ip.dst, ip.ttl
+            proto = ip.proto
+            if ip.ttl == 0:
+                mark('TTL=0')
+
+            if proto == 6 and TCP in packet:
+                d['protocols'].append('TCP')
+                t = packet[TCP]
+                d['src_port'], d['dst_port'] = str(t.sport), str(t.dport)
+                d['flags'] = _tcp_flags_str(int(t.flags))
+                d['window'] = int(getattr(t, 'window', 0))
+                d['seq'] = int(getattr(t, 'seq', 0))
+                d['ack'] = int(getattr(t, 'ack', 0))
+                if int(t.flags) == 0:
+                    mark('NULL flags')
+                elif int(t.flags) & 0x29 == 0x29:
+                    mark('XMAS scan')
+                _parse_tcp_app(packet, d, mark)
+
+            elif proto == 17 and UDP in packet:
+                d['protocols'].append('UDP')
+                u = packet[UDP]
+                d['src_port'], d['dst_port'] = str(u.sport), str(u.dport)
+                label = _UDP_APP_PORTS.get(u.dport) or _UDP_APP_PORTS.get(u.sport)
+                if label:
+                    d['protocols'].append(label)
+                    d['info'] = f"{label} {d['src_ip']}:{d['src_port']} → {d['dst_ip']}:{d['dst_port']}"
+                else:
+                    d['info'] = f"UDP {d['src_ip']}:{d['src_port']} → {d['dst_ip']}:{d['dst_port']}"
+
+            elif proto == 1 and ICMP in packet:
+                d['protocols'].append('ICMP')
+                ic = packet[ICMP]
+                name = _ICMP_TYPES.get(ic.type, f'Type {ic.type}')
+                d['info'] = f"ICMP {d['src_ip']} → {d['dst_ip']}: {name} (Code: {ic.code})"
+                if ic.type in (5, 13, 14):
+                    mark(f'ICMP type {ic.type}')
+            else:
+                d['info'] = f"IP {d['src_ip']} → {d['dst_ip']} (Proto: {proto})"
+
+        elif _IPV6_OK and IPv6 is not None and IPv6 in packet:
+            d['protocols'].append('IPv6')
+            d['src_ip'] = packet[IPv6].src
+            d['dst_ip'] = packet[IPv6].dst
+            d['info'] = f"IPv6 {d['src_ip']} → {d['dst_ip']}"
+
+        elif ARP in packet:
+            d['protocols'].append('ARP')
+            a = packet[ARP]
+            op = 'Request' if a.op == 1 else 'Reply' if a.op == 2 else f'Op {a.op}'
+            d['src_ip'], d['dst_ip'] = a.psrc, a.pdst
+            d['src_mac'], d['dst_mac'] = a.hwsrc, a.hwdst
+            d['info'] = f"ARP {op}: {a.psrc} ({a.hwsrc}) → {a.pdst}"
+            mark('ARP packet')
+        else:
+            d['protocols'].append('Unknown')
+            d['info'] = 'Unknown Packet Type'
+
+        # Printable payload (for Follow-Stream / inspection)
+        if Raw in packet:
+            try:
+                load = bytes(packet[Raw].load)[:2000]
+                d['payload'] = ''.join(chr(b) if 32 <= b <= 126 else '.' for b in load)
+            except Exception:
+                pass
+    except Exception as e:
+        d['info'] = d['info'] or f'Parse error: {e}'
+
+    try:
+        d['hex'] = _hex_view(bytes(packet))
+    except Exception:
+        d['hex'] = ''
+    return d
+
+
+def _parse_tcp_app(packet, d, mark):
+    """Resolve TCP application-layer protocol + info line."""
+    t = packet[TCP]
+    dport, sport = t.dport, t.sport
+    label = _TCP_APP_PORTS.get(dport) or _TCP_APP_PORTS.get(sport)
+    base = f"{d['src_ip']}:{d['src_port']} → {d['dst_ip']}:{d['dst_port']}"
+
+    if label == 'HTTP' and Raw in packet:
+        try:
+            payload = bytes(packet[Raw].load)
+            first = payload.split(b'\r\n', 1)[0].decode('utf-8', 'ignore')[:100]
+            if first:
+                d['protocols'].append('HTTP')
+                d['info'] = f'HTTP: {first}'
+                if payload[:10].upper().startswith(b'CONNECT'):
+                    mark('HTTP CONNECT method')
+                return
+        except Exception:
+            pass
+
+    if label:
+        d['protocols'].append(label)
+        d['info'] = f'{label} {base}'
+        if label == 'TELNET':
+            mark('Telnet (unencrypted)')
+        elif label == 'SMB':
+            mark('SMB protocol')
+        elif label == 'NetBIOS':
+            mark('NetBIOS')
+    else:
+        d['info'] = f"TCP {base} {d['flags']}".rstrip()
+
+
+class _PacketSniffer:
+    """Live capture engine with the security-detection rules from the
+    original RealTimeCaptureThread, adapted to feed an SSE queue."""
+
+    def __init__(self):
+        self.running = False
+        self.q: queue.Queue = queue.Queue(maxsize=10000)
+        self.raw = deque(maxlen=20000)          # raw packets for PCAP export
+        self.count = 0
+        self._asniffer = None
+        self.iface = None
+        self.filter = ''
+        # security state
+        self.arp_cache = {}
+        self.ping_flood = defaultdict(list)
+        self.syn_flood = defaultdict(list)
+        self.port_scans = defaultdict(list)
+        self.icmp_requests = defaultdict(list)
+        self.thresholds = {
+            'arp_spoof': 2, 'ping_flood': 50, 'syn_flood': 100,
+            'port_scan': 20, 'icmp_redirect': 1, 'smb_attack': 5,
+        }
+
+    # ── lifecycle ────────────────────────────────────────────
+    def start(self, filter_expr: str, iface: Optional[str]):
+        self.running = True
+        self.count = 0
+        self.filter = filter_expr or ''
+        self.iface = iface
+        self.arp_cache.clear()
+        for dd in (self.ping_flood, self.syn_flood, self.port_scans, self.icmp_requests):
+            dd.clear()
+        self.raw.clear()
+        self._asniffer = AsyncSniffer(
+            prn=self._on_packet,
+            filter=filter_expr or None,
+            store=False,
+            iface=iface or None,
+        )
+        self._asniffer.start()
+
+    def stop(self):
+        self.running = False
+        if self._asniffer is not None:
+            try:
+                self._asniffer.stop()
+            except Exception:
+                pass
+            self._asniffer = None
+
+    def _emit_alert(self, atype, severity, source, dest, desc):
+        alert = {
+            'type': atype, 'severity': severity, 'source': source,
+            'destination': dest, 'description': desc,
+            'time': datetime.now().strftime('%H:%M:%S'),
+            'timestamp': datetime.now().isoformat(),
+        }
+        try:
+            self.q.put_nowait(('alert', alert))
+        except queue.Full:
+            pass
+        # Mirror into the global Security Log (My System → Security Logs)
+        level = 'CRITICAL' if severity in ('High', 'Critical') else 'WARNING'
+        _add_security_event(level, 'ATTACK', f'{atype} → {source}', desc)
+
+    # ── capture callback (runs on scapy's sniff thread) ──────
+    def _on_packet(self, packet):
+        if not self.running:
+            return
+        self.count += 1
+        try:
+            self.raw.append(packet)
+        except Exception:
+            pass
+        try:
+            data = _parse_packet(packet, self.count)
+            try:
+                self.q.put_nowait(('packet', data))
+            except queue.Full:
+                try:
+                    self.q.get_nowait()
+                    self.q.put_nowait(('packet', data))
+                except Exception:
+                    pass
+            self._analyze(packet)
+        except Exception:
+            pass
+
+    # ── security analysis (ported rules) ─────────────────────
+    def _analyze(self, packet):
+        now = time.time()
+        try:
+            if ARP in packet:
+                self._arp_spoof(packet)
+            if ICMP in packet:
+                self._icmp_attacks(packet, now)
+            if TCP in packet and int(packet[TCP].flags) == 2:   # SYN
+                self._syn_flood(packet, now)
+            if TCP in packet or UDP in packet:
+                self._port_scan(packet, now)
+            if ICMP in packet and packet[ICMP].type == 8:       # Echo request
+                self._ping_sweep(packet, now)
+        except Exception:
+            pass
+
+    def _arp_spoof(self, packet):
+        try:
+            ip, mac = packet[ARP].psrc, packet[ARP].hwsrc
+            if ip in self.arp_cache and self.arp_cache[ip] != mac:
+                self._emit_alert(
+                    'ARP Spoofing', 'High', f'{ip} ({mac})', 'Network',
+                    f'IP {ip} changed MAC from {self.arp_cache[ip]} to {mac}')
+            self.arp_cache[ip] = mac
+        except Exception:
+            pass
+
+    def _icmp_attacks(self, packet, now):
+        try:
+            if IP not in packet:
+                return
+            src = packet[IP].src
+            if packet[ICMP].type == 5:
+                self._emit_alert('ICMP Redirect', 'Medium', src, packet[IP].dst,
+                                 'ICMP redirect packet detected - possible MITM')
+            if packet[ICMP].type == 8:
+                self.ping_flood[src].append(now)
+                self.ping_flood[src] = [t for t in self.ping_flood[src] if now - t < 1]
+                if len(self.ping_flood[src]) > self.thresholds['ping_flood']:
+                    self._emit_alert('Ping Flood', 'Critical', src, 'Multiple',
+                                     f'{len(self.ping_flood[src])} ICMP echo requests in 1s')
+                    self.ping_flood[src] = []
+        except Exception:
+            pass
+
+    def _syn_flood(self, packet, now):
+        try:
+            if IP not in packet:
+                return
+            src = packet[IP].src
+            self.syn_flood[src].append(now)
+            self.syn_flood[src] = [t for t in self.syn_flood[src] if now - t < 1]
+            if len(self.syn_flood[src]) > self.thresholds['syn_flood']:
+                self._emit_alert('SYN Flood', 'Critical', src, packet[IP].dst,
+                                 f'{len(self.syn_flood[src])} SYN packets in 1s')
+                self.syn_flood[src] = []
+        except Exception:
+            pass
+
+    def _port_scan(self, packet, now):
+        try:
+            if IP not in packet:
+                return
+            src = packet[IP].src
+            if TCP in packet:
+                dport = packet[TCP].dport
+            elif UDP in packet:
+                dport = packet[UDP].dport
+            else:
+                return
+            key = f'{src}_{packet[IP].dst}'
+            self.port_scans[key].append((dport, now))
+            self.port_scans[key] = [(p, t) for p, t in self.port_scans[key] if now - t < 10]
+            unique = {p for p, _ in self.port_scans[key]}
+            if len(unique) > self.thresholds['port_scan']:
+                self._emit_alert('Port Scan', 'High', src, packet[IP].dst,
+                                 f'{len(unique)} unique ports in 10s')
+                self.port_scans[key] = []
+        except Exception:
+            pass
+
+    def _ping_sweep(self, packet, now):
+        try:
+            if IP not in packet:
+                return
+            src = packet[IP].src
+            key = f'{src}_sweep'
+            self.icmp_requests[key].append((packet[IP].dst, now))
+            self.icmp_requests[key] = [(ip, t) for ip, t in self.icmp_requests[key] if now - t < 2]
+            unique = {ip for ip, _ in self.icmp_requests[key]}
+            if len(unique) > 10:
+                self._emit_alert('Ping Sweep', 'High', src, 'Multiple',
+                                 f'ICMP requests to {len(unique)} different hosts')
+                self.icmp_requests[key] = []
+        except Exception:
+            pass
+
+
+_sniffer: Optional['_PacketSniffer'] = None
+_sniffer_lock = threading.Lock()
+
+
+# ── API: available capture interfaces ─────────────────────────
+@app.route('/api/sniff/interfaces', methods=['GET'])
+def api_sniff_interfaces():
+    if not SCAPY_AVAILABLE:
+        return jsonify({'scapy': False, 'interfaces': [], 'is_root': has_privileges()})
+    try:
+        ifaces = [str(i) for i in get_if_list()]
+    except Exception:
+        ifaces = []
+    return jsonify({'scapy': True, 'interfaces': ifaces, 'is_root': has_privileges()})
+
+
+# ── API: START capture (SSE stream of packets + alerts) ───────
+@app.route('/api/sniff/start', methods=['POST'])
+def api_sniff_start():
+    global _sniffer
+    data = request.get_json(force=True, silent=True) or {}
+    iface = (data.get('interface') or '').strip() or None
+    if iface in ('any', 'all'):
+        iface = None
+    filt = (data.get('filter') or '').strip()
+
+    if not SCAPY_AVAILABLE:
+        return jsonify({'error': 'Scapy is not installed. Run: pip install scapy'}), 503
+
+    def generate():
+        global _sniffer
+
+        def sse(event, payload):
+            return f"data: {json.dumps({'event': event, 'data': payload})}\n\n"
+
+        with _sniffer_lock:
+            if _sniffer and _sniffer.running:
+                _sniffer.stop()
+            _sniffer = _PacketSniffer()
+            snf = _sniffer
+
+        _log_sniff_event(iface, filt)
+        try:
+            snf.start(filt, iface)
+        except PermissionError:
+            yield sse('error', 'Permission denied — run the backend as root for packet capture.')
+            return
+        except Exception as e:
+            yield sse('error', f'Could not start capture: {e}')
+            return
+
+        yield sse('started', {'interface': iface or 'all', 'filter': filt})
+
+        while snf.running:
+            try:
+                kind, val = snf.q.get(timeout=0.5)
+            except queue.Empty:
+                yield ': keepalive\n\n'      # keep the connection warm
+                continue
+            yield sse(kind, val)
+
+        # Flush anything buffered after stop
+        while True:
+            try:
+                kind, val = snf.q.get_nowait()
+            except queue.Empty:
+                break
+            yield sse(kind, val)
+
+        yield sse('done', {'count': snf.count})
+
+    return Response(stream_with_context(generate()),
+                    mimetype='text/event-stream',
+                    headers={'X-Accel-Buffering': 'no', 'Cache-Control': 'no-cache'})
+
+
+# ── API: STOP capture ─────────────────────────────────────────
+@app.route('/api/sniff/stop', methods=['POST'])
+def api_sniff_stop():
+    with _sniffer_lock:
+        if _sniffer and _sniffer.running:
+            count = _sniffer.count
+            _sniffer.stop()
+            return jsonify({'status': 'stopped', 'count': count})
+    return jsonify({'status': 'no active capture'})
+
+
+# ── API: alert thresholds ─────────────────────────────────────
+@app.route('/api/sniff/config', methods=['GET', 'POST'])
+def api_sniff_config():
+    defaults = {'arp_spoof': 2, 'ping_flood': 50, 'syn_flood': 100,
+                'port_scan': 20, 'icmp_redirect': 1, 'smb_attack': 5}
+    if request.method == 'POST':
+        data = request.get_json(force=True, silent=True) or {}
+        with _sniffer_lock:
+            target = _sniffer.thresholds if _sniffer else defaults
+            for k in list(target.keys()):
+                if k in data:
+                    try:
+                        target[k] = int(data[k])
+                    except (TypeError, ValueError):
+                        pass
+            current = dict(target)
+        return jsonify({'ok': True, 'thresholds': current})
+    with _sniffer_lock:
+        current = dict(_sniffer.thresholds) if _sniffer else defaults
+    return jsonify({'thresholds': current})
+
+
+# ── API: export captured packets as a .pcap ───────────────────
+@app.route('/api/sniff/export/pcap', methods=['GET'])
+def api_sniff_export_pcap():
+    if not SCAPY_AVAILABLE:
+        return jsonify({'error': 'Scapy not installed'}), 503
+    with _sniffer_lock:
+        pkts = list(_sniffer.raw) if _sniffer else []
+    if not pkts:
+        return jsonify({'error': 'No captured packets to export'}), 400
+    CAP_DIR = Path('captures')
+    CAP_DIR.mkdir(exist_ok=True)
+    fname = f"capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pcap"
+    fpath = CAP_DIR / fname
+    try:
+        wrpcap(str(fpath), pkts)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+    _add_security_event('INFO', 'SYSTEM', f'Capture exported → {fname}', f'{len(pkts)} packets')
+    return send_from_directory(str(CAP_DIR.absolute()), fname, as_attachment=True)
+
+
+def _log_sniff_event(iface, filt):
+    _add_security_event('WARNING', 'NETWORK',
+                        f'Packet capture started → {iface or "all interfaces"}',
+                        f'Filter: {filt or "none"}')
+
+
 # ── STATIC FILES ──────────────────────────────────────────────
 @app.route('/')
 def index():
@@ -1702,6 +2224,7 @@ if __name__ == '__main__':
     print(f"  Root/Admin: {has_privileges()}")
     print(f"  nmap      : {'✓' if _tool_available('nmap') else '✗ MISSING'}")
     print(f"  netdiscover: {'✓' if _tool_available('netdiscover') else '✗ (will fall back to nmap -sn)'}")
+    print(f"  scapy     : {'✓' if SCAPY_AVAILABLE else '✗ (packet sniffer disabled — pip install scapy)'}")
     print()
     # Bind to loopback only: this tool runs real nmap and exposes file
     # encrypt/decrypt with no authentication. Set BLUESTRIKE_HOST=0.0.0.0
